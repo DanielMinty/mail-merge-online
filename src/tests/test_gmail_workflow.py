@@ -146,12 +146,14 @@ class GmailWorkflowTests(unittest.TestCase):
                     card.append(name);
                     const progress = document.createElement('progress');
                     progress.textContent = 'Uploading';
+                    progress.max = 100;
+                    progress.value = 0;
                     card.append(progress);
                     cards.append(card);
                     file.text().then(contents => {
                         setTimeout(() => {
                             card.dataset.contents = contents;
-                            progress.remove();
+                            progress.value = 100;
                         }, 300);
                     });
                 }
@@ -174,6 +176,118 @@ class GmailWorkflowTests(unittest.TestCase):
         self.assertIn("attachments", reviews[0])
         self.assertEqual([message["attachments"] for message in self.page.evaluate("window.sent")],
                          [[["Outreach brief.pdf", "frozen PDF bytes"], ["Détails.txt", "details"]]] * 2)
+
+    def test_gmail_waits_for_completed_upload_token_on_a_split_filename(self):
+        self.page.evaluate("""() => {
+            const draft = get('compose');
+            draft.setAttribute('role', 'dialog');
+            const picker = Object.assign(document.createElement('input'), {
+                type: 'file', name: 'Filedata', multiple: true, hidden: true,
+            });
+            const attach = Object.assign(document.createElement('button'), {textContent: 'Attach files'});
+            attach.onclick = () => picker.click();
+            draft.append(attach, picker);
+            picker.onchange = () => {
+                const card = document.createElement('div');
+                card.className = 'dL';
+                const panel = document.createElement('div');
+                panel.dataset.testid = 'attachment-item';
+                const token = Object.assign(document.createElement('input'), {type: 'hidden', name: 'attach'});
+                const link = document.createElement('a');
+                link.href = '#attachment';
+                link.title = 'Outreach brief.pdf (1.7 MB)';
+                link.append(Object.assign(document.createElement('span'), {textContent: 'Outreach brief'}),
+                            Object.assign(document.createElement('span'), {textContent: '.pdf (1.7 MB)'}));
+                panel.append(token, link);
+                card.append(panel);
+                draft.append(card);
+                setTimeout(() => {
+                    token.value = 'completed-upload-id';
+                    link.dataset.uploadComplete = 'true';
+                }, 400);
+            };
+        }""")
+        message = replace(MESSAGES[0], attachments=(Attachment("Outreach brief.pdf", b"test PDF"),))
+        compose = prepare_message(self.page, PROFILE, message, self.stop)
+        self.assertEqual(compose.locator("a[data-upload-complete]").count(), 1)
+        compose.locator(".dL").evaluate("card => card.replaceWith(card.cloneNode(true))")
+        verify_message(compose, PROFILE, message)
+        self.assertEqual(self.page.evaluate("window.sent"), [])
+
+    def test_gmail_paperclip_with_nested_tooltip_opens_one_picker(self):
+        self.add_attachment_controls()
+        self.page.get_by_role("button", name="Attach files", include_hidden=True).evaluate("""button => {
+            button.setAttribute('aria-label', 'Attach files \u202a(⌘ShiftA)\u202c');
+            const icon = document.createElement('span');
+            icon.title = 'Attach files';
+            icon.textContent = 'Paperclip';
+            button.replaceChildren(icon);
+        }""")
+        message = replace(MESSAGES[0], attachments=(Attachment("brief.pdf", b"test PDF"),))
+        compose = prepare_message(self.page, PROFILE, message, self.stop)
+        self.assertEqual(compose.locator("#attachments [data-contents]").count(), 1)
+
+    def test_batch_delay_starts_after_next_attachment_finishes_uploading(self):
+        self.add_attachment_controls()
+        messages = tuple(replace(message, attachments=(Attachment("brief.pdf", b"complete"),))
+                         for message in MESSAGES)
+        waits = []
+        page = self.page
+
+        class RecordingStop(threading.Event):
+            def wait(self, seconds):
+                state = page.evaluate("""() => ({
+                    submitted: window.sent.length,
+                    uploaded: [...get('attachments').children].map(card => card.dataset.contents),
+                    progress: [...get('attachments').querySelectorAll('progress')].filter(bar => bar.position !== 1).length,
+                })""")
+                waits.append((seconds, state))
+                return self.is_set()
+
+        run_batch(page, PROFILE, messages, "timed", self.ledger, RecordingStop(),
+                  lambda *_: True, lambda _: None, delay=5)
+        self.assertEqual(waits, [(5, {"submitted": 1, "uploaded": ["complete"], "progress": 0})])
+        self.assertEqual(page.evaluate("window.sent.length"), 2)
+
+    def test_provider_error_is_reported_before_attachment_timeout(self):
+        self.add_attachment_controls()
+        self.page.locator("input[type=file]").evaluate("""picker => {
+            picker.onchange = () => {
+                const banner = document.createElement('div');
+                banner.setAttribute('role', 'alert');
+                banner.textContent = 'Upload failed. Try attaching again.';
+                document.body.append(banner);
+            };
+        }""")
+        message = replace(MESSAGES[0], attachments=(Attachment("brief.pdf", b"test PDF"),))
+        with patch("draft_attachments.UPLOAD_TIMEOUT", 0.5), self.assertRaisesRegex(MergeError, "Upload failed"):
+            prepare_message(self.page, PROFILE, message, self.stop)
+        self.assertEqual(self.page.evaluate("window.sent"), [])
+
+    def test_gmail_signature_layout_after_attachment_upload_is_available_for_review(self):
+        self.add_attachment_controls()
+        self.page.locator("input[type=file]").evaluate("""picker => {
+            picker.addEventListener('change', () => {
+                get('body').querySelector('table').removeAttribute('cellpadding');
+            });
+        }""")
+        sheet = Sheet(("email", "name"), (
+            (2, {"email": "alex@example.com", "name": "Alex"}),
+            (3, {"email": "taylor@example.com", "name": "Taylor"}),
+        ))
+        messages = merge(sheet, "email", "", "", "Hi {{name}}", "Hello {{name}},",
+                         signature_html='<table cellpadding="8"><tr><td><a href="https://example.org/">Sender</a></td></tr></table>',
+                         attachments=(Attachment("brief.pdf", b"test PDF"),))
+        reviews = []
+        run_batch(self.page, PROFILE, messages, "formatted", self.ledger, self.stop,
+                  lambda title, review, kind: reviews.append(review) or True, lambda _: None, delay=0)
+        self.assertIn("Gmail web adjusted some formatting", reviews[0])
+        sent = self.page.evaluate("window.sent")
+        self.assertEqual(len(sent), 2)
+        for draft in sent:
+            self.assertIn('href="https://example.org/"', draft["html"])
+            self.assertNotIn("cellpadding", draft["html"])
+            self.assertEqual(draft["attachments"], [["brief.pdf", "test PDF"]])
 
     def test_replaced_attachment_blocks_send(self):
         self.add_attachment_controls()

@@ -61,13 +61,15 @@ on the next action. Exiting the app closes its managed browsers.
    and sending account, and approve in the app. It verifies recipients, subject,
    body, and selected attachments before each Send action. If the site rejects
    an upload or the app cannot verify it, the batch pauses at that draft.
+   For each email after the first, the delay starts once its attachments have
+   finished uploading.
 
 Gmail, Outlook, and the recipient's email client can change how fonts, CSS,
 and images render. For a logo, use **Image → Image file** to embed it in the
 message. Outlook uploads it through **Pictures**. Public image URLs may need
 the recipient to allow external images. The app pauses if an image fails
 to display in the draft. Use **Open first draft** to check the formatted email
-in the sending mailbox. If Outlook adjusts the styling, review how the first
+in the sending mailbox. If Gmail or Outlook adjusts the styling, review how the first
 draft looks before approving the batch.
 
 **Stop** stops between messages after recording any current Send result.

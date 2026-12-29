@@ -558,7 +558,8 @@ def run_batch(inbox, profile, messages, campaign, ledger, stop, ask, log, delay=
     log(f"Preparing the first email. {len(pending)} remaining; {len(messages)-len(pending)} previously submitted.")
     compose = prepare_message(inbox, profile, pending[0], stop)
     approved_formatting = draft_formatting_changes(compose, pending[0])
-    formatting_review = ("\n\nOutlook adjusted some formatting. Check the visible draft, including the images and layout, before approving."
+    service = PROVIDER_NAMES[profile.get("provider", "outlook")]
+    formatting_review = (f"\n\n{service} adjusted some formatting. Check the visible draft, including the images and layout, before approving."
                          if approved_formatting else "")
     attachment_review = " and attachments" if pending[0].attachments else ""
     action = f"Start sending all {len(pending)} remaining emails at {schedule_label(scheduled_at)}?\nKeep this app, browser and computer awake until the batch finishes." if scheduled_at else f"Send all {len(pending)} remaining personalized emails now?"
@@ -576,15 +577,20 @@ def run_batch(inbox, profile, messages, campaign, ledger, stop, ask, log, delay=
         for index, message in enumerate(pending):
             check_stop(stop)
             if index:
+                if not message.attachments and stop.wait(delay):
+                    raise Cancelled("Stopped. Submitted emails are recorded; remaining rows are pending.")
+                if message.attachments:
+                    log(f"Uploading attachments for email {index+1} of {len(pending)}.")
                 compose = prepare_message(inbox, profile, message, stop)
                 if draft_formatting_changes(compose, message) != approved_formatting:
-                    raise MergeError("Outlook formatted this draft differently from the reviewed draft. Review it before retrying.")
-            # This rechecks the draft after the timer, including any user edits.
+                    raise MergeError(f"{service} formatted this draft differently from the reviewed draft. Review it before retrying.")
+                if message.attachments:
+                    log(f"Attachments are ready. Waiting {delay:g} seconds before sending email {index+1}.")
+                    if stop.wait(delay):
+                        raise Cancelled("Stopped. Submitted emails are recorded; remaining rows are pending.")
+            # Recheck the draft after approval or a timer, including any user edits.
             submit_message(compose, profile, message, campaign, ledger, stop)
             log(f"{index+1}/{len(pending)} submitted — row {message.row}: {message.to}")
-            if index + 1 < len(pending):
-                if stop.wait(delay):
-                    raise Cancelled("Stopped. Submitted emails are recorded; remaining rows are pending.")
         if record:
             record.update("complete")
         log("Batch completed. The mail website accepted the Send actions; check Sent / Sent Items for delivery status.")
@@ -673,7 +679,7 @@ def browser_task(mode, url, mailbox, state_dir, messages, campaign, stop, ask, l
                 compose = prepare_message(page, profile, messages[0], stop)
                 log(f"First personalized draft is open in {service}. Nothing was sent.")
                 if draft_formatting_changes(compose, messages[0]):
-                    log("Outlook adjusted some formatting. Check the image and layout in the visible draft.")
+                    log(f"{service} adjusted some formatting. Check the images and layout in the visible draft.")
                 ask("Inspect the draft", "Review To, CC, subject, body and any attachments in the browser. Do not send this draft manually if you plan to run the full batch. Choose OK to return to the app. The browser and draft remain open; close or discard the draft and return to the inbox before the next batch.", "okcancel")
             elif mode in ("send", "schedule"):
                 ledger = Ledger(state_dir / "send-history.sqlite3")

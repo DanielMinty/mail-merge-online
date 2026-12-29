@@ -21,7 +21,7 @@ INLINE_SOURCE = re.compile(r'\bsrc="' + IMAGE_REF + r'([a-f0-9]{64})"')
 UPLOAD_WAIT = 25
 IMAGE_LOAD_WAIT = 8
 OUTLOOK_PICTURES = re.compile(r'^(Pictures(?: inline)?|Insert (?:pictures|images)(?: inline)?|Insert picture)$', re.I)
-OUTLOOK_FORMATTING_CHANGES = {'font, color, or text styling', 'table, list, background, or layout'}
+REVIEWABLE_FORMATTING_CHANGES = {'font, color, or text styling', 'table, list, background, or layout'}
 FILE_SUFFIX = {'image/png': 'png', 'image/jpeg': 'jpg', 'image/gif': 'gif',
                'image/webp': 'webp', 'image/bmp': 'bmp'}
 PREPARED = WeakKeyDictionary()
@@ -185,9 +185,9 @@ def verify_rich_body(body, message, uploaded=None, provider='outlook'):
         raise MergeError('The formatted draft changed after it was prepared. Open a fresh draft to review it again.')
     changes = ()
     problems = result['problems']
-    if provider == 'outlook':
-        changes = tuple(item for item in problems if item in OUTLOOK_FORMATTING_CHANGES)
-        problems = [item for item in problems if item not in OUTLOOK_FORMATTING_CHANGES]
+    if provider in ('gmail', 'outlook'):
+        changes = tuple(item for item in problems if item in REVIEWABLE_FORMATTING_CHANGES)
+        problems = [item for item in problems if item not in REVIEWABLE_FORMATTING_CHANGES]
     expected = result['expectedImages']
     actual = result['images']
     if len(expected) != len(actual):
