@@ -466,6 +466,17 @@ def verify_message(page, profile, message, uploaded=None):
         verify_attachments(subject, message.attachments)
 
 
+def check_send_control(send, provider):
+    if not send.is_enabled():
+        raise MergeError("The Send button is disabled. Check the draft.")
+    if provider == "gmail":
+        try:
+            send.scroll_into_view_if_needed(timeout=5000)
+            send.click(trial=True, timeout=5000)
+        except BrowserTimeout as exc:
+            raise MergeError("Gmail's Send button is out of reach. Expand the draft or close any menu covering its toolbar, then try again with a fresh draft.") from exc
+
+
 def prepare_message(inbox, profile, message, stop):
     compose = open_compose(inbox, profile, stop)
     check_stop(stop)
@@ -507,8 +518,7 @@ def prepare_message(inbox, profile, message, stop):
     verify_message(compose, profile, message, uploaded)
     # Validate the action before asking the user to approve the batch, so a
     # stale mapping cannot surface only after that approval.
-    if not send.is_enabled():
-        raise MergeError("The Send button is disabled. Check the draft.")
+    check_send_control(send, profile.get("provider"))
     return compose
 
 
@@ -517,8 +527,8 @@ def submit_message(compose, profile, message, campaign, ledger, stop, acknowledg
     verify_message(compose, profile, message)
     send = visible_unique(compose, profile["send"])
     subject = visible_unique(compose, profile["subject"])
-    if not send.is_enabled():
-        raise MergeError("The Send button is disabled. Check the draft.")
+    check_send_control(send, profile.get("provider"))
+    check_stop(stop)
     ledger.record(campaign, message, "attempting", "Send action is starting")
     try:
         send.click(timeout=12000)

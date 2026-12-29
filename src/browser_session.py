@@ -44,10 +44,16 @@ class BrowserSessions:
             configure_browser_cache()
             from playwright.sync_api import sync_playwright
             self.playwright = sync_playwright().start()
+        if self.headless:
+            window_options = {"viewport": {"width": 1280, "height": 850}}
+        else:
+            # A fixed viewport can put Gmail's composer footer below the
+            # browser's actual content area, even in a maximized window.
+            window_options = {"no_viewport": True, "args": ["--start-maximized"]}
+        browser_dir = str(Path(state_dir) / "browser")
         try:
             context = self.playwright.chromium.launch_persistent_context(
-                str(Path(state_dir) / "browser"), channel=channel, headless=self.headless,
-                viewport={"width": 1280, "height": 850})
+                browser_dir, channel=channel, headless=self.headless, **window_options)
         except Exception as exc:
             if channel == "chrome":
                 raise MergeError("Google Chrome could not open. Install Chrome or choose Chromium in the app.") from exc
@@ -61,8 +67,7 @@ class BrowserSessions:
                 subprocess.run([node, cli, "install", "chromium"], check=True,
                                env=get_driver_env(), capture_output=True, text=True, timeout=600)
                 context = self.playwright.chromium.launch_persistent_context(
-                    str(Path(state_dir) / "browser"), channel=None, headless=self.headless,
-                    viewport={"width": 1280, "height": 850})
+                    browser_dir, channel=channel, headless=self.headless, **window_options)
             except (OSError, subprocess.CalledProcessError, subprocess.TimeoutExpired) as install_error:
                 raise MergeError("Chromium download could not finish. Check your internet connection and try again.") from install_error
         self.contexts[key] = (context, channel)

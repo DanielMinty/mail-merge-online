@@ -59,7 +59,7 @@ class BrowserCacheTests(unittest.TestCase):
         manager = MagicMock()
         manager.start.side_effect = start
         with tempfile.TemporaryDirectory() as directory, patch("playwright.sync_api.sync_playwright", return_value=manager), patch("browser_session.subprocess.run") as install:
-            sessions = BrowserSessions(headless=True)
+            sessions = BrowserSessions()
             opened, created = sessions.get_context(Path(directory))
             cache = os.environ["PLAYWRIGHT_BROWSERS_PATH"]
             self.assertEqual(observed_paths, [cache])
@@ -68,6 +68,10 @@ class BrowserCacheTests(unittest.TestCase):
             self.assertTrue(created)
             self.assertIs(opened, context)
             self.assertEqual(driver.chromium.launch_persistent_context.call_count, 2)
+            for launch in driver.chromium.launch_persistent_context.call_args_list:
+                self.assertTrue(launch.kwargs["no_viewport"])
+                self.assertIn("--start-maximized", launch.kwargs["args"])
+                self.assertNotIn("viewport", launch.kwargs)
             reused, created = sessions.get_context(Path(directory))
             self.assertIs(reused, context)
             self.assertFalse(created)

@@ -10,6 +10,7 @@ import unittest
 from unittest.mock import patch
 
 from playwright.sync_api import sync_playwright
+from playwright.sync_api import expect
 
 from mail_providers import GMAIL_URL, validate_provider_url
 from draft_attachments import upload_attachments, verify_attachments
@@ -107,6 +108,16 @@ class GmailWorkflowTests(unittest.TestCase):
         verify_message(self.page, PROFILE, MESSAGES[0])
         self.assertEqual(self.page.evaluate('window.sent'), [])
         self.assertTrue(self.page.locator('#addresses').is_visible())
+
+    def test_small_gmail_composer_reveals_send_without_submitting(self):
+        self.page.set_viewport_size({"width": 800, "height": 480})
+        self.page.add_style_tag(content="""
+            #compose { max-height: 400px; overflow: auto; }
+            #body { min-height: 650px; }
+        """)
+        prepare_message(self.page, PROFILE, MESSAGES[0], self.stop)
+        expect(self.page.locator("#send")).to_be_in_viewport(ratio=1)
+        self.assertEqual(self.page.evaluate("window.sent"), [])
 
     def add_attachment_controls(self, outlook=False):
         self.page.evaluate("""outlook => {
