@@ -37,22 +37,44 @@ on the next action. Exiting the app closes its managed browsers.
    row. Select the Email column and optional CC column.
 2. Use **CC on every email** for shared CC recipients, separated by commas or
    semicolons.
-3. Write the subject and plain-text body. Use placeholders matching spreadsheet
-   headers, such as `{{first_name}}`. Include your signature: the app replaces
-   the website's editable body.
-4. Click **Preview** and select rows to review complete messages.
-   **Export preview** saves a local CSV.
-5. Use **Open first draft** to check the actual website fields without sending.
+3. Write the subject and body. Use **Edit rich text…** to format the message,
+   insert an image, add links or tables, and set the background. Paste formatted
+   content from another app, or use **Import HTML** or **HTML source** for an
+   email template with inline CSS. Use public image URLs or insert image files
+   directly. Use placeholders matching spreadsheet headers, such as
+   `{{first_name}}`. Save the template from the browser editor.
+4. Select a saved **Signature** or choose **No signature**. Add, edit, or delete
+   signatures from **Manage…**. To reuse a Gmail or Outlook signature, copy it
+   into a new signature in the editor. The app replaces the compose body,
+   including any signature inserted automatically by the mailbox. If you have
+   a signature typed in your template, edit the template to remove it.
+5. Click **Add files…** under **Attachments on every email** to select one or
+   more files. Every message in the batch gets the same files. Select files in
+   the list and click **Remove selected** to take them out.
+6. Click **Preview** and select a row. Use **View formatted…** to see its rich
+   layout in your browser. **Export preview** saves a CSV with an HTML column
+   for formatted messages and lists attachment filenames when files are selected.
+7. Use **Open first draft** to check the actual website fields and uploaded
+   attachments without sending.
    The draft and browser remain open. Discard this draft before a batch.
-6. Click **Send batch**, follow the inbox prompt, review the first actual email
+8. Click **Send batch**, follow the inbox prompt, review the first actual email
    and sending account, and approve in the app. It verifies recipients, subject,
-   and body before each Send action.
+   body, and selected attachments before each Send action. If the site rejects
+   an upload or the app cannot verify it, the batch pauses at that draft.
+
+Gmail, Outlook, and the recipient's email client can change how fonts, CSS,
+and images render. For a logo, use **Image → Image file** to embed it in the
+message. Outlook uploads it through **Pictures**. Public image URLs may need
+the recipient to allow external images. The app pauses if an image fails
+to display in the draft. Use **Open first draft** to check the formatted email
+in the sending mailbox. If Outlook adjusts the styling, review how the first
+draft looks before approving the batch.
 
 **Stop** stops between messages after recording any current Send result.
 **Send history** records submitted messages. Rerunning an unchanged batch skips
 submitted recipients. For an uncertain result, check Gmail **Sent** or Outlook
 **Sent Items** before resolving it in history. Changing recipients, content,
-account, or URL creates a different batch.
+account, URL, or attachment filenames or contents creates a different batch.
 
 ## Schedule sending
 
@@ -65,7 +87,7 @@ the app starts the batch, using the configured delay between messages.
 awake, and connected until sending finishes.** Messages are not queued in
 Gmail's online Scheduled folder. Stop cancels the timer. After restarting the
 app, review and schedule again; timers never resume automatically. Send history
-is preserved.
+is preserved. A running batch uses the file contents read when you prepared it.
 
 Past or invalid times are rejected. Ambiguous or nonexistent daylight-saving
 times require a different time or UTC. If the computer wakes more than two

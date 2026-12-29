@@ -1,4 +1,6 @@
 """End-to-end batch checks against a local Gmail-style compose fixture."""
+import base64
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 import json
 from pathlib import Path
@@ -10,8 +12,11 @@ from unittest.mock import patch
 from playwright.sync_api import sync_playwright
 
 from mail_providers import GMAIL_URL, validate_provider_url
-from merge_core import Ledger, MergeError, Message
+from draft_attachments import upload_attachments, verify_attachments
+from merge_core import Attachment, Ledger, MergeError, Message, Sheet, campaign_key, merge, read_attachments
 from owa_browser import Cancelled, calibrate, ensure_recipient_fields, prepare_message, run_batch, submit_message, verify_message
+
+PHOTO_DATA = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAusB9Y9ZP2kAAAAASUVORK5CYII='
 
 
 def spec(selector):
@@ -65,7 +70,7 @@ FIXTURE = '''
   });
   get('send').onclick = () => {
     const addresses = row => Array.from(get(row).querySelectorAll('[data-hovercard-id]')).map(e => e.getAttribute('data-hovercard-id'));
-    window.sent.push({to:addresses('to-row'),cc:addresses('cc-row'),subject:document.querySelector('[name=subjectbox]').value,body:get('body').innerText});
+    window.sent.push({to:addresses('to-row'),cc:addresses('cc-row'),subject:document.querySelector('[name=subjectbox]').value,body:get('body').innerText,html:get('body').innerHTML});
     get('compose').hidden = true;
   };
 </script>
@@ -87,6 +92,8 @@ class GmailWorkflowTests(unittest.TestCase):
         self.context = self.browser.new_context()
         self.addCleanup(self.context.close)
         self.context.route("**/*", lambda route: route.abort())
+        self.context.route('https://example.org/*.png', lambda route: route.fulfill(
+            content_type='image/png', body=base64.b64decode(PHOTO_DATA)))
         self.page = self.context.new_page()
         self.page.set_content(FIXTURE)
         self.stop = threading.Event()
@@ -100,6 +107,310 @@ class GmailWorkflowTests(unittest.TestCase):
         verify_message(self.page, PROFILE, MESSAGES[0])
         self.assertEqual(self.page.evaluate('window.sent'), [])
         self.assertTrue(self.page.locator('#addresses').is_visible())
+
+    def add_attachment_controls(self, outlook=False):
+        self.page.evaluate("""outlook => {
+            const attach = document.createElement('button');
+            attach.textContent = outlook ? 'Attach file' : 'Attach files';
+            const picker = Object.assign(document.createElement('input'), {
+                type: 'file', multiple: !outlook, hidden: true,
+            });
+            const browse = document.createElement('button');
+            browse.textContent = 'Browse this computer';
+            browse.hidden = true;
+            const cards = document.createElement('div');
+            cards.id = 'attachments';
+            get('compose').append(attach, picker, browse, cards);
+            get('compose-new').addEventListener('click', () => cards.replaceChildren());
+            attach.onclick = () => outlook ? browse.hidden = false : picker.click();
+            browse.onclick = () => { browse.hidden = true; picker.click(); };
+            picker.onchange = () => {
+                for (const file of picker.files) {
+                    const card = document.createElement('div');
+                    card.className = outlook ? '' : 'dL';
+                    if (outlook) card.dataset.testid = 'attachment-item';
+                    const name = document.createElement('button');
+                    name.title = file.name;
+                    name.textContent = file.name;
+                    card.append(name);
+                    const progress = document.createElement('progress');
+                    progress.textContent = 'Uploading';
+                    card.append(progress);
+                    cards.append(card);
+                    file.text().then(contents => {
+                        setTimeout(() => {
+                            card.dataset.contents = contents;
+                            progress.remove();
+                        }, 300);
+                    });
+                }
+                picker.value = '';
+            };
+            get('send').addEventListener('click', () => {
+                window.sent.at(-1).attachments = [...cards.children].map(card =>
+                    [card.firstElementChild.title, card.dataset.contents]);
+            });
+        }""", outlook)
+
+    def test_gmail_uploads_shared_files_before_each_send(self):
+        self.add_attachment_controls()
+        attach = (Attachment("Outreach brief.pdf", b"frozen PDF bytes"),
+                  Attachment("Détails.txt", b"details"))
+        messages = tuple(replace(message, attachments=attach) for message in MESSAGES)
+        reviews = []
+        run_batch(self.page, PROFILE, messages, "attached", self.ledger, self.stop,
+                  lambda title, review, kind: reviews.append(review) or True, lambda _: None, delay=0)
+        self.assertIn("attachments", reviews[0])
+        self.assertEqual([message["attachments"] for message in self.page.evaluate("window.sent")],
+                         [[["Outreach brief.pdf", "frozen PDF bytes"], ["Détails.txt", "details"]]] * 2)
+
+    def test_replaced_attachment_blocks_send(self):
+        self.add_attachment_controls()
+        message = replace(MESSAGES[0], attachments=(Attachment("brief.pdf", b"original"),))
+        compose = prepare_message(self.page, PROFILE, message, self.stop)
+        self.page.locator(".dL").evaluate("card => card.replaceWith(card.cloneNode(true))")
+        with self.assertRaisesRegex(MergeError, "attachments in the draft changed"):
+            submit_message(compose, PROFILE, message, "attached", self.ledger, self.stop)
+        self.assertEqual(self.page.evaluate("window.sent"), [])
+
+    def test_outlook_uses_browse_this_computer_for_a_single_file_input(self):
+        self.add_attachment_controls(outlook=True)
+        # Keep the fixture's existing recipient widgets and exercise the
+        # Outlook attachment menu on the composed page.
+        compose = prepare_message(self.page, PROFILE, MESSAGES[0], self.stop)
+        subject = compose.locator("[name=subjectbox]")
+        attachments = (Attachment("file.txt", b"first"), Attachment("file.txt", b"second"))
+        upload_attachments(subject, compose.locator("#send"), attachments, "outlook", lambda: None)
+        verify_attachments(subject, attachments)
+        self.assertEqual(compose.locator("#attachments > div").evaluate_all(
+            "cards => cards.map(card => card.dataset.contents)"), ["first", "second"])
+
+    def test_rejected_upload_stops_preparation(self):
+        self.add_attachment_controls()
+        self.page.locator("input[type=file]").evaluate("picker => { picker.onchange = null; }")
+        message = replace(MESSAGES[0], body="See brief.pdf", attachments=(Attachment("brief.pdf", b"data"),))
+        with patch("draft_attachments.UPLOAD_TIMEOUT", 0.3), self.assertRaisesRegex(MergeError, "completed attachments"):
+            prepare_message(self.page, PROFILE, message, self.stop)
+        self.assertEqual(self.page.evaluate("window.sent"), [])
+
+    def test_attachment_content_changes_campaign_and_missing_file_is_rejected(self):
+        path = Path(self.temporary.name) / "brief.pdf"
+        path.write_bytes(b"version 1")
+        original = read_attachments([str(path)])
+        path.write_bytes(b"version 2")
+        revised = read_attachments([str(path)])
+        self.assertEqual(original[0].data, b"version 1")
+        first = (replace(MESSAGES[0], attachments=original),)
+        second = (replace(MESSAGES[0], attachments=revised),)
+        self.assertNotEqual(campaign_key(GMAIL_URL, "me@example.com", first),
+                            campaign_key(GMAIL_URL, "me@example.com", second))
+        path.unlink()
+        with self.assertRaisesRegex(MergeError, "Cannot read attachment 'brief.pdf'"):
+            read_attachments([str(path)])
+
+    def test_rich_template_personalizes_formatting_and_replaces_the_provider_signature(self):
+        self.page.evaluate('''() => document.querySelector('#compose-new').addEventListener('click', () => {
+          document.querySelector('#body').innerHTML = '<div>Provider signature</div>';
+        })''')
+        sheet = Sheet(('email', 'name'), ((2, {'email': 'alex@example.com', 'name': 'Alex & team'}),))
+        [message] = merge(sheet, 'email', '', '', 'Hello {{name}}', '', body_html='''
+          <h2 style="font-family: Georgia; color: #295c70">Hi {{name}}</h2>
+          <table width="100%"><tr><td bgcolor="#d6ecda" style="padding: 12px"><b>Thanks!</b></td></tr></table>
+          <a href="https://example.org/">Details</a><br><img src="https://example.org/photo.png" width="64" alt="Team photo">''',
+            signature_html='<p><i>Jordan</i></p>')
+        prepare_message(self.page, PROFILE, message, self.stop)
+        draft = self.page.locator('#body')
+        self.assertNotIn('Provider signature', draft.inner_text())
+        self.assertIn('Hi Alex & team', draft.inner_text())
+        self.assertIn('Jordan', draft.inner_text())
+        self.assertEqual(draft.locator('img').get_attribute('width'), '64')
+        draft.locator('h2').evaluate("heading => heading.style.color = 'red'")
+        with self.assertRaisesRegex(MergeError, 'formatted draft changed'):
+            submit_message(self.page, PROFILE, message, 'campaign', self.ledger, self.stop)
+        self.assertEqual(self.page.evaluate('window.sent'), [])
+
+    def test_inline_image_uses_the_mailbox_paste_handler(self):
+        self.page.evaluate('''() => document.querySelector('#body').addEventListener('paste', event => {
+          const file = event.clipboardData.files[0];
+          if (!file) return;
+          event.preventDefault();
+          window.inlineFile = file.type;
+          document.execCommand('insertHTML', false, '<img src="https://example.org/provider-upload.png">');
+        })''')
+        sheet = Sheet(('email',), ((2, {'email': 'alex@example.com'}),))
+        html = f'<p>Before</p><img alt="Logo" width="42" src="data:image/png;base64,{PHOTO_DATA}"><p>After</p>'
+        [message] = merge(sheet, 'email', '', '', 'Photo', '', body_html=html)
+        prepare_message(self.page, PROFILE, message, self.stop)
+        self.assertEqual(self.page.evaluate('window.inlineFile'), 'image/png')
+        image = self.page.locator('#body img')
+        self.assertEqual(image.get_attribute('src'), 'https://example.org/provider-upload.png')
+        self.assertEqual(image.get_attribute('alt'), 'Logo')
+        submit_message(self.page, PROFILE, message, 'campaign', self.ledger, self.stop)
+        [sent] = self.page.evaluate('window.sent')
+        self.assertIn('src="https://example.org/provider-upload.png"', sent['html'])
+        self.assertEqual(self.ledger.status('campaign', message.to), 'submitted')
+
+    def test_outlook_embeds_an_image_through_its_native_pictures_button(self):
+        self.page.evaluate('''() => {
+          const body = document.querySelector('#body');
+          body.onfocus = document.querySelector('[name=subjectbox]').onfocus = null;
+          body.addEventListener('paste', event => {
+            if (event.clipboardData.files.length) window.filePasteRequested = true;
+            event.preventDefault();
+            body.innerHTML = event.clipboardData.getData('text/html');
+          });
+          const html = Object.getOwnPropertyDescriptor(Element.prototype, 'innerHTML');
+          Object.defineProperty(HTMLTemplateElement.prototype, 'innerHTML', {
+            get: html.get,
+            set(markup) { html.set.call(this, markup.replace(/<img[^>]+mailmerge-inline:[^>]+>/g, '')); }
+          });
+          const button = document.createElement('button');
+          button.textContent = 'Pictures';
+          const input = document.createElement('input');
+          input.type = 'file'; input.hidden = true;
+          document.querySelector('#compose').prepend(button, input);
+          let range;
+          button.onmousedown = () => { range = window.getSelection().getRangeAt(0).cloneRange(); };
+          button.onclick = () => input.click();
+          input.onchange = () => {
+            window.inlineFile = input.files[0].type;
+            body.focus();
+            window.getSelection().removeAllRanges();
+            window.getSelection().addRange(range);
+            const url = URL.createObjectURL(input.files[0]);
+            const host = document.createElement('span');
+            host.dataset.picture = '';
+            const stored = new Image();
+            stored.src = url;
+            stored.id = 'native-outlook-image';
+            stored.style.cssText = 'width: 0; height: 0';
+            host.append(stored);
+            const visible = new Image();
+            visible.src = url;
+            visible.style.width = '120px';
+            host.attachShadow({mode: 'open'}).append(visible);
+            range.deleteContents();
+            range.insertNode(host);
+          };
+        }''')
+        profile = {**PROFILE, 'provider': 'outlook'}
+        sheet = Sheet(('email',), ((2, {'email': 'alex@example.com'}),))
+        html = (f'<table><tr><td><img src="data:image/png;base64,{PHOTO_DATA}" alt="Logo" width="42"></td>'
+                '<td>Picture caption</td></tr></table>')
+        [message] = merge(sheet, 'email', '', '', 'Photo', '', body_html=html)
+        prepare_message(self.page, profile, message, self.stop)
+        self.assertIsNone(self.page.evaluate('window.filePasteRequested'))
+        self.assertEqual(self.page.evaluate('window.inlineFile'), 'image/png')
+        self.assertEqual(self.page.locator('[data-picture]').evaluate(
+            'host => host.shadowRoot.querySelector("img").getBoundingClientRect().width'), 42)
+        submit_message(self.page, profile, message, 'campaign', self.ledger, self.stop)
+        self.assertEqual(self.ledger.status('campaign', message.to), 'submitted')
+
+    def test_image_with_a_valid_url_but_broken_pixels_blocks_the_draft(self):
+        self.context.route('https://example.org/broken.png', lambda route: route.abort())
+        sheet = Sheet(('email',), ((2, {'email': 'alex@example.com'}),))
+        [message] = merge(sheet, 'email', '', '', 'Photo', '',
+                          body_html='<p>Photo</p><img src="https://example.org/broken.png" alt="Logo">')
+        with patch('rich_draft.IMAGE_LOAD_WAIT', 0), self.assertRaisesRegex(MergeError, 'did not display'):
+            prepare_message(self.page, PROFILE, message, self.stop)
+        self.assertEqual(self.page.evaluate('window.sent'), [])
+
+    def test_no_signature_removes_the_automatic_outlook_signature(self):
+        self.page.evaluate('''() => {
+          const body = document.querySelector('#body');
+          body.onfocus = document.querySelector('[name=subjectbox]').onfocus = null;
+          document.querySelector('#compose-new').addEventListener('click', () => {
+            body.innerHTML = '<div><b>Mailbox signature</b></div>';
+          });
+        }''')
+        profile = {**PROFILE, 'provider': 'outlook'}
+        message = Message(2, 'alex@example.com', (), 'Hello', 'Hi Alex\n\nThanks!')
+        prepare_message(self.page, profile, message, self.stop)
+        self.assertEqual(self.page.locator('#body').inner_text().rstrip(), message.body)
+        self.assertEqual(self.page.evaluate('window.sent'), [])
+
+    def test_modern_outlook_confirms_the_exact_address_when_enter_is_too_early(self):
+        self.page.evaluate('''() => {
+          document.querySelector('#body').onfocus = document.querySelector('[name=subjectbox]').onfocus = null;
+          const editor = document.createElement('div');
+          editor.contentEditable = 'true';
+          editor.setAttribute('aria-label', 'To');
+          editor.style.minHeight = '24px';
+          document.querySelector('[name=to]').replaceWith(editor);
+          editor.addEventListener('keydown', event => {
+            window.outlookToKey = event.key;
+            if (event.key !== 'Enter') return;
+            event.preventDefault();
+            setTimeout(() => {
+              const address = editor.textContent.trim();
+              const picker = document.createElement('div');
+              picker.setAttribute('role', 'listbox');
+              picker.setAttribute('aria-label', 'Recipient Picker');
+              for (const optionAddress of [address + '.other', address]) {
+                const button = document.createElement('button');
+                button.textContent = 'Use this address: ' + optionAddress;
+                button.onclick = () => {
+                  window.outlookSelectedAddress = optionAddress;
+                  const chip = document.createElement('span');
+                  chip.contentEditable = 'false';
+                  chip.title = optionAddress;
+                  chip.textContent = 'Committed recipient';
+                  editor.replaceChildren(chip);
+                  picker.remove();
+                };
+                picker.append(button);
+              }
+              document.body.append(picker);
+            }, 200);
+          });
+        }''')
+        profile = {**PROFILE, 'provider': 'outlook', 'to': spec('div[aria-label="To"]')}
+        message = Message(2, 'alex@example.com', (), 'Hello', 'Hi Alex')
+        prepare_message(self.page, profile, message, self.stop)
+        self.assertEqual(self.page.evaluate('window.outlookToKey'), 'Enter')
+        self.assertEqual(self.page.evaluate('window.outlookSelectedAddress'), message.to)
+        self.assertEqual(self.page.locator('#to-row [contenteditable=false]').get_attribute('title'), message.to)
+        self.page.locator('div[aria-label="To"]').evaluate("editor => editor.append('unresolved')")
+        with self.assertRaisesRegex(MergeError, 'unresolved address in the To field'):
+            verify_message(self.page, profile, message)
+        self.assertEqual(self.page.evaluate('window.sent'), [])
+
+    def test_modern_outlook_waits_for_a_directory_match_before_enter(self):
+        self.page.evaluate('''() => {
+          document.querySelector('#body').onfocus = document.querySelector('[name=subjectbox]').onfocus = null;
+          const editor = document.createElement('div');
+          editor.contentEditable = 'true';
+          editor.setAttribute('aria-label', 'To');
+          editor.style.minHeight = '24px';
+          document.querySelector('[name=to]').replaceWith(editor);
+
+          const picker = document.createElement('div');
+          picker.setAttribute('role', 'listbox');
+          picker.setAttribute('aria-label', 'Recipient Picker');
+          document.body.append(picker);
+          editor.oninput = () => setTimeout(() => {
+            const option = document.createElement('div');
+            option.setAttribute('role', 'option');
+            option.textContent = 'Alexander Example - ' + editor.textContent.trim();
+            picker.append(option);
+          }, 250);
+          editor.onkeydown = event => {
+            if (event.key !== 'Enter') return;
+            event.preventDefault();
+            window.enterUsedReadyPicker = Boolean(picker.firstChild);
+            if (!window.enterUsedReadyPicker) return;
+            const chip = document.createElement('span');
+            chip.contentEditable = 'false';
+            chip.textContent = picker.firstChild.textContent;
+            editor.replaceChildren(chip);
+            picker.remove();
+          };
+        }''')
+        profile = {**PROFILE, 'provider': 'outlook', 'to': spec('div[aria-label="To"]')}
+        message = Message(2, 'alex@example.com', (), 'Hello', 'Hi Alex')
+        prepare_message(self.page, profile, message, self.stop)
+        self.assertTrue(self.page.evaluate('window.enterUsedReadyPicker'))
+        self.assertEqual(self.page.evaluate('window.sent'), [])
 
     def test_setup_reopens_collapsed_rows_before_validating_mappings(self):
         selections = iter(('new', 'show_cc', 'to', 'cc', 'to_area', 'cc_area',

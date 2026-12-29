@@ -20,6 +20,8 @@ try {
     Run-Checked $python @('-m', 'PyInstaller', '--noconfirm', '--clean', '--windowed', '--onedir',
         '--name', 'Web Mail Merge', '--icon', (Join-Path $src 'assets\app-icon-512.png'),
         '--add-data', "$(Join-Path $src 'assets\app-icon-512.png');assets",
+        '--add-data', "$(Join-Path $src 'assets\email_editor');assets\email_editor",
+        '--add-data', "$(Join-Path $src 'rich_draft.js');.",
         '--add-data', "$(Join-Path $src 'picker.js');.", '--collect-all', 'playwright',
         '--distpath', (Join-Path $build 'dist'), '--workpath', (Join-Path $build 'work'),
         '--specpath', $build, (Join-Path $src 'mail_merge.py'))

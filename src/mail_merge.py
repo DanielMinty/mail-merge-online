@@ -6,20 +6,23 @@ import json
 import os
 import queue
 import sys
+import tempfile
 import threading
 import tkinter as tk
 from datetime import datetime, timedelta
 from pathlib import Path
-from tkinter import filedialog, messagebox, scrolledtext, ttk
+from tkinter import filedialog, messagebox, scrolledtext, simpledialog, ttk
 from zoneinfo import ZoneInfo
 
 from merge_core import (Ledger, MergeError, campaign_key, column_key, csv_safe,
-                        email_address, merge, profile_key, read_sheet, validate_url)
+                        email_address, merge, profile_key, read_attachments, read_sheet, validate_url)
 from owa_browser import Cancelled, browser_task
 from mail_providers import GMAIL_URL, PROVIDER_NAMES, provider_for_url, validate_provider_url
 from scheduling import DEFAULT_ZONE, parse_schedule, schedule_label
 from browser_session import BrowserWorker
 from app_icon import install_app_icon
+from email_editor import EmailEditor
+from rich_content import RichTemplate, plain_html
 
 ROOT = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent))
 
@@ -37,6 +40,7 @@ def state_directory():
 
 
 STATE = state_directory()
+NO_SIGNATURE = "No signature"
 
 
 class MailMergeApp:
@@ -54,6 +58,15 @@ class MailMergeApp:
         self.messages = ()
         self.controls = []
         settings = self.load_settings()
+        self.editor = None
+        self.edit_session = None
+        self.body_html = settings.get("body_html")
+        self.body_format = settings.get("body_format", "plain") if self.body_html else "plain"
+        self.plain_body = settings.get("body", "Hi {{name}},\n\nI wanted to get in touch with you.")
+        self.signatures = settings.get("signatures", {})
+        self.attachment_paths = settings.get("attachment_paths", [])
+        selected_signature = settings.get("signature")
+        self.signature = tk.StringVar(value=selected_signature if selected_signature in self.signatures else NO_SIGNATURE)
         self._provider_key = settings.get("provider", provider_for_url(settings.get("url", "")))
         if self._provider_key not in PROVIDER_NAMES:
             self._provider_key = "outlook"
@@ -119,12 +132,54 @@ class MailMergeApp:
         preview = ttk.Frame(panes)
         panes.add(editor, weight=1)
         panes.add(preview, weight=1)
-        ttk.Label(editor, text="Message template (plain text; include your signature)").pack(anchor="w")
+        editor_header = ttk.Frame(editor)
+        editor_header.pack(fill="x", padx=(0, 10))
+        self.body_label = ttk.Label(editor_header, text="Message template")
+        self.body_label.pack(side="left")
+        rich_edit = ttk.Button(editor_header, text="Edit rich text…", command=self.edit_body)
+        rich_edit.pack(side="right")
+        self.plain_button = ttk.Button(editor_header, text="Use plain text", command=self.use_plain_body)
+        self.controls.append(rich_edit)
+        self.cancel_editor = ttk.Button(editor, text="Cancel open editor…", command=self.cancel_edit)
         self.body = scrolledtext.ScrolledText(editor, wrap="word", height=12, font=("Arial", 12), undo=True)
         self.body.pack(fill="both", expand=True, padx=(0, 10), pady=5)
-        self.body.insert("1.0", settings.get("body", "Hi {{name}},\n\nI wanted to get in touch with you.\n\nBest,\n[Your name]"))
-        self.controls.append(self.body)
-        ttk.Label(preview, text="Preview — select a row to see its full message").pack(anchor="w")
+        footer = ttk.Frame(editor)
+        footer.pack(fill="x", padx=(0, 10))
+        ttk.Label(footer, text="Signature").pack(side="left")
+        self.signature_combo = ttk.Combobox(footer, textvariable=self.signature, width=15, state="readonly")
+        self.signature_combo.pack(side="left", padx=5, fill="x", expand=True)
+        self.signature_combo.bind("<<ComboboxSelected>>", self.signature_changed)
+        button = ttk.Menubutton(footer, text="Manage…")
+        self.signature_menu = tk.Menu(button, tearoff=False)
+        self.signature_menu.add_command(label="New signature…", command=self.new_signature)
+        self.signature_menu.add_command(label="Edit selected signature…", command=self.edit_signature)
+        self.signature_menu.add_command(label="Delete selected signature…", command=self.delete_signature)
+        button.configure(menu=self.signature_menu)
+        button.pack(side="right")
+        self.controls.extend((self.signature_combo, button))
+        attachments = ttk.Frame(editor)
+        attachments.pack(fill="x", padx=(0, 10), pady=(8, 0))
+        ttk.Label(attachments, text="Attachments on every email").pack(side="left")
+        add_files = ttk.Button(attachments, text="Add files…", command=self.add_attachments)
+        remove_files = ttk.Button(attachments, text="Remove selected", command=self.remove_attachments)
+        remove_files.pack(side="right")
+        add_files.pack(side="right", padx=5)
+        files = ttk.Frame(editor)
+        files.pack(fill="x", padx=(0, 10), pady=(3, 0))
+        self.attachment_list = tk.Listbox(files, height=2, selectmode="extended", exportselection=False)
+        file_scroll = ttk.Scrollbar(files, orient="vertical", command=self.attachment_list.yview)
+        self.attachment_list.configure(yscrollcommand=file_scroll.set)
+        file_scroll.pack(side="right", fill="y")
+        self.attachment_list.pack(fill="x")
+        self.controls.extend((add_files, remove_files, self.attachment_list))
+        self.refresh_attachments()
+        self.refresh_signature_options()
+        self.refresh_body()
+        preview_header = ttk.Frame(preview)
+        preview_header.pack(fill="x")
+        ttk.Label(preview_header, text="Personalized preview").pack(side="left")
+        self.formatted_preview = ttk.Button(preview_header, text="View formatted…", command=self.open_formatted_preview, state="disabled")
+        self.formatted_preview.pack(side="right")
         self.table = ttk.Treeview(preview, columns=("row", "to", "cc"), show="headings", height=5)
         for name, width, label in (("row", 45, "Row"), ("to", 205, "To"), ("cc", 200, "CC")):
             self.table.heading(name, text=label)
@@ -184,13 +239,145 @@ class MailMergeApp:
         STATE.chmod(0o700)
         settings = {name: getattr(self, name).get() for name in ("url", "mailbox", "file", "email_col", "cc_col", "global_cc", "subject", "delay")}
         settings["sheet"] = self.sheet_name.get()
-        settings["body"] = self.body.get("1.0", "end-1c")
+        settings["body"] = self.body.get("1.0", "end-1c") if self.body_format == "plain" else self.plain_body
+        settings.update(body_format=self.body_format, body_html=self.body_html,
+                        signatures=self.signatures, signature=self.signature.get(),
+                        attachment_paths=self.attachment_paths)
         self.accounts[self._provider_key] = {"url": self.url.get(), "mailbox": self.mailbox.get()}
         settings.update(provider=self._provider_key, browser=self.browser.get(),
                         accounts=self.accounts, schedule=self.schedule_defaults)
         path = STATE / "settings.json"
-        path.write_text(json.dumps(settings, ensure_ascii=False, indent=2), encoding="utf-8")
-        path.chmod(0o600)
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=STATE, delete=False) as stream:
+            pending = Path(stream.name)
+            try:
+                json.dump(settings, stream, ensure_ascii=False, indent=2)
+                stream.close()
+                pending.replace(path)
+            finally:
+                pending.unlink(missing_ok=True)
+
+    def refresh_body(self):
+        rich = self.body_format == "rich"
+        self.body.configure(state="normal")
+        self.body.delete("1.0", "end")
+        self.body.insert("1.0", RichTemplate(self.body_html).text if rich else self.plain_body)
+        self.body.edit_reset()
+        self.body.configure(state="disabled" if rich else "normal")
+        self.body_label.configure(text="Rich-text template" if rich else "Plain-text template")
+        if rich:
+            self.plain_button.pack(side="right", padx=(0, 5))
+        else:
+            self.plain_button.pack_forget()
+
+    def invalidate_preview(self):
+        self.messages = ()
+        self.table.delete(*self.table.get_children())
+        self.detail.configure(state="normal")
+        self.detail.delete("1.0", "end")
+        self.detail.configure(state="disabled")
+        self.formatted_preview.configure(state="disabled")
+
+    def use_plain_body(self):
+        if self.busy or self.edit_session:
+            return
+        self.plain_body = RichTemplate(self.body_html).text
+        self.body_format = "plain"
+        self.refresh_body()
+        self.invalidate_preview()
+        self.save_settings()
+        self.status.set("Switched to plain text. Preview to review the message.")
+
+    def refresh_signature_options(self):
+        self.signature_combo.configure(values=(NO_SIGNATURE, *sorted(self.signatures, key=str.casefold)))
+        state = "disabled" if self.signature.get() == NO_SIGNATURE else "normal"
+        self.signature_menu.entryconfigure(1, state=state)
+        self.signature_menu.entryconfigure(2, state=state)
+
+    def signature_changed(self, _event=None):
+        self.refresh_signature_options()
+        self.invalidate_preview()
+        self.save_settings()
+
+    def new_signature(self):
+        name = simpledialog.askstring("New signature", "Name for this signature", parent=self.root)
+        if not name or not name.strip():
+            return
+        name = name.strip()
+        if name.casefold() in {NO_SIGNATURE.casefold(), *(item.casefold() for item in self.signatures)}:
+            messagebox.showerror("Choose another name", "A signature with that name already exists.")
+            return
+        self.open_editor(title=f"New signature · {name}", html="", signature=name)
+
+    def edit_signature(self):
+        name = self.signature.get()
+        if name in self.signatures:
+            self.open_editor(title=f"Edit signature · {name}", html=self.signatures[name], signature=name)
+
+    def delete_signature(self):
+        name = self.signature.get()
+        if self.edit_session or name not in self.signatures:
+            return
+        if messagebox.askyesno("Delete signature", f"Delete the saved signature “{name}”?"):
+            del self.signatures[name]
+            self.signature.set(NO_SIGNATURE)
+            self.signature_changed()
+
+    def edit_body(self):
+        html = self.body_html if self.body_format == "rich" else plain_html(self.body.get("1.0", "end-1c"))
+        self.open_editor(title="Edit message template", html=html)
+
+    def open_editor(self, *, title, html, signature=None):
+        if self.busy:
+            return
+        if self.edit_session and not self.cancel_edit():
+            return
+        fields = ["{{" + column_key(header) + "}}" for header in self.sheet.headers] if self.sheet else []
+        revision = object()
+        try:
+            if self.editor is None:
+                self.editor = EmailEditor()
+            data = {"title": title, "html": html, "fields": fields,
+                    "subtitle": "Save changes to return to Web Mail Merge.",
+                    "saveLabel": "Save signature" if signature else "Save template"}
+            token = self.editor.open(data, lambda result: self.events.put(("edit", (revision, signature, result))))
+        except OSError as exc:
+            messagebox.showerror("Could not open editor", str(exc))
+            return
+        self.edit_session = (token, revision)
+        self.cancel_editor.pack(anchor="e", padx=(0, 10), before=self.body)
+        self.status.set("Rich-text editor opened in your browser. Save or cancel there before previewing or sending.")
+
+    def cancel_edit(self):
+        if not self.edit_session:
+            return True
+        if not messagebox.askyesno("Cancel editor", "Discard any unsaved changes in the open browser editor?"):
+            return False
+        self.editor.revoke(self.edit_session[0])
+        self.edit_session = None
+        self.cancel_editor.pack_forget()
+        return True
+
+    def finish_edit(self, revision, signature, html):
+        if not self.edit_session or self.edit_session[1] is not revision:
+            return
+        self.edit_session = None
+        self.cancel_editor.pack_forget()
+        if html is None:
+            self.status.set("Editing cancelled.")
+            return
+        if signature:
+            self.signatures[signature] = html
+            self.signature.set(signature)
+            self.refresh_signature_options()
+        else:
+            if self.body_format == "plain":
+                self.plain_body = self.body.get("1.0", "end-1c")
+            self.body_html = html
+            self.body_format = "rich"
+            self.refresh_body()
+        self.invalidate_preview()
+        self.save_settings()
+        self.status.set("Signature saved." if signature else "Rich-text template saved.")
 
     def change_provider(self, _event=None):
         self.accounts[self._provider_key] = {"url": self.url.get(), "mailbox": self.mailbox.get()}
@@ -251,6 +438,28 @@ class MailMergeApp:
             self.sheet_name.set("")
             self.load_columns()
 
+    def refresh_attachments(self):
+        self.attachment_list.delete(0, "end")
+        for path in self.attachment_paths:
+            self.attachment_list.insert("end", f"{Path(path).name}  ({Path(path).parent})")
+
+    def add_attachments(self):
+        paths = filedialog.askopenfilenames(title="Attach files to every email", parent=self.root)
+        if paths:
+            self.attachment_paths = list(dict.fromkeys((*self.attachment_paths, *paths)))
+            self.refresh_attachments()
+            self.invalidate_preview()
+            self.save_settings()
+
+    def remove_attachments(self):
+        selected = self.attachment_list.curselection()
+        if selected:
+            for index in reversed(selected):
+                del self.attachment_paths[index]
+            self.refresh_attachments()
+            self.invalidate_preview()
+            self.save_settings()
+
     def load_columns(self):
         try:
             self.sheet = read_sheet(self.file.get(), self.sheet_name.get().strip())
@@ -261,17 +470,22 @@ class MailMergeApp:
             if self.cc_col.get() not in self.sheet.headers:
                 self.cc_col.set(next((h for h in self.sheet.headers if column_key(h) in ("cc", "cc_email", "cc_emails")), ""))
             self.placeholders.configure(text="Available placeholders: " + "  ".join("{{" + column_key(h) + "}}" for h in self.sheet.headers))
-            self.messages = ()
-            self.table.delete(*self.table.get_children())
+            self.invalidate_preview()
             self.status.set(f"Loaded {len(self.sheet.rows)} recipient rows. Preview to validate all addresses and placeholders.")
         except Exception as exc:
             self.sheet = None
             messagebox.showerror("Cannot load spreadsheet", str(exc))
 
     def build(self):
+        if self.edit_session:
+            raise MergeError("Save or cancel the open rich-text editor first.")
         # Re-read the actual file on every action, so stale previews cannot be sent.
         self.sheet = read_sheet(self.file.get(), self.sheet_name.get().strip())
-        self.messages = merge(self.sheet, self.email_col.get(), self.cc_col.get(), self.global_cc.get(), self.subject.get(), self.body.get("1.0", "end-1c"))
+        self.messages = merge(self.sheet, self.email_col.get(), self.cc_col.get(), self.global_cc.get(),
+                              self.subject.get(), self.body.get("1.0", "end-1c"),
+                              body_html=self.body_html if self.body_format == "rich" else None,
+                              signature_html=self.signatures.get(self.signature.get()),
+                              attachments=read_attachments(self.attachment_paths))
         self.table.delete(*self.table.get_children())
         for index, message in enumerate(self.messages):
             self.table.insert("", "end", iid=str(index), values=(message.row, message.to, "; ".join(message.cc)))
@@ -285,18 +499,37 @@ class MailMergeApp:
         try:
             self.build()
         except Exception as exc:
-            self.messages = ()
+            self.invalidate_preview()
             messagebox.showerror("Preview needs attention", str(exc))
 
-    def show_selected(self, _event=None):
+    def selected_message(self):
         selected = self.table.selection()
-        if not selected or not self.messages:
+        return self.messages[int(selected[0])] if selected and self.messages else None
+
+    def show_selected(self, _event=None):
+        message = self.selected_message()
+        self.formatted_preview.configure(state="normal" if message and message.html is not None else "disabled")
+        if not message:
             return
-        message = self.messages[int(selected[0])]
         self.detail.configure(state="normal")
         self.detail.delete("1.0", "end")
-        self.detail.insert("1.0", f"To: {message.to}\nCC: {'; '.join(message.cc) or '(none)'}\nSubject: {message.subject}\n\n{message.body}")
+        attachments = "\nAttachments: " + ", ".join(file.name for file in message.attachments) if message.attachments else ""
+        self.detail.insert("1.0", f"To: {message.to}\nCC: {'; '.join(message.cc) or '(none)'}\nSubject: {message.subject}{attachments}\n\n{message.body}")
         self.detail.configure(state="disabled")
+
+    def open_formatted_preview(self):
+        message = self.selected_message()
+        if not message or message.html is None:
+            return
+        try:
+            if self.editor is None:
+                self.editor = EmailEditor()
+            cc = f" · CC {', '.join(message.cc)}" if message.cc else ""
+            attachments = f" · Attachments: {', '.join(file.name for file in message.attachments)}" if message.attachments else ""
+            self.editor.open({"title": message.subject, "subtitle": f"To {message.to}{cc}{attachments}",
+                              "html": message.preview_html(), "preview": True})
+        except OSError as exc:
+            messagebox.showerror("Could not open preview", str(exc))
 
     def config(self):
         url = validate_provider_url(self._provider_key, self.url.get())
@@ -328,7 +561,7 @@ class MailMergeApp:
                         return
                     prior = {row[0] for row in ledger.connection.execute("SELECT DISTINCT recipient FROM messages WHERE campaign != ? AND status IN ('submitted','attempting','uncertain')", (campaign,))}
                     overlap = sum(m.to.casefold() in prior for m in messages)
-                    if overlap and not messagebox.askyesno("Previously contacted recipients", f"{overlap} recipients have send history in another batch. Editing the recipient list, template, CC, website or mailbox creates a new batch.\n\nContinue preparing this new batch for review?"):
+                    if overlap and not messagebox.askyesno("Previously contacted recipients", f"{overlap} recipients have send history in another batch. Editing the recipient list, template, CC, attachments, website or mailbox creates a new batch.\n\nContinue preparing this new batch for review?"):
                         return
                 finally:
                     ledger.close()
@@ -369,6 +602,8 @@ class MailMergeApp:
             else:
                 control.configure(state="disabled" if value else "normal")
         self.stop_button.configure(state="normal" if value else "disabled")
+        self.body.configure(state="disabled" if value or self.body_format == "rich" else "normal")
+        self.plain_button.configure(state="disabled" if value else "normal")
 
     def request_stop(self):
         self.stop.set()
@@ -397,6 +632,11 @@ class MailMergeApp:
                 elif kind == "error":
                     self.status.set("Paused: " + data)
                     messagebox.showerror("Task paused", data)
+                elif kind == "edit":
+                    try:
+                        self.finish_edit(*data)
+                    except OSError as exc:
+                        messagebox.showerror("Could not save editor changes", str(exc))
                 elif kind == "done":
                     self.set_busy(False)
         except queue.Empty:
@@ -484,9 +724,21 @@ class MailMergeApp:
             if path:
                 with open(path, "w", encoding="utf-8-sig", newline="") as stream:
                     writer = csv.writer(stream)
-                    writer.writerow(["Row", "To", "CC", "Subject", "Body"])
+                    rich = messages[0].html is not None
+                    attached = bool(messages[0].attachments)
+                    headers = ["Row", "To", "CC", "Subject", "Body"]
+                    if rich:
+                        headers.append("HTML body")
+                    if attached:
+                        headers.append("Attachments")
+                    writer.writerow(headers)
                     for message in messages:
-                        writer.writerow([csv_safe(v) for v in (message.row, message.to, "; ".join(message.cc), message.subject, message.body)])
+                        values = (message.row, message.to, "; ".join(message.cc), message.subject, message.body)
+                        if rich:
+                            values += (message.preview_html(),)
+                        if attached:
+                            values += ("\n".join(file.name for file in message.attachments),)
+                        writer.writerow([csv_safe(v) for v in values])
                 self.status.set("Preview saved. No emails were sent.")
         except Exception as exc:
             messagebox.showerror("Cannot export preview", str(exc))
@@ -496,8 +748,12 @@ class MailMergeApp:
             if messagebox.askyesno("Stop task", "A browser task is running. Stop it? This window will stay open until the current send result is recorded."):
                 self.request_stop()
             return
+        if not self.cancel_edit():
+            return
         self.save_settings()
         self.browser_worker.close()
+        if self.editor:
+            self.editor.close()
         self.root.destroy()
 
 

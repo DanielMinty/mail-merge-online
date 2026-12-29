@@ -1,0 +1,113 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Web Mail Merge</title>
+<link rel="stylesheet" href="editor.css">
+<script src="editor.js" defer></script>
+<main>
+  <header class="page-header">
+    <div>
+      <h1 id="title">Web Mail Merge</h1>
+      <p id="subtitle"></p>
+    </div>
+    <div id="actions" class="actions" hidden>
+      <button id="cancel" type="button">Cancel</button>
+      <button id="save" class="primary" type="button">Save template</button>
+    </div>
+  </header>
+  <p id="status" role="status">Opening…</p>
+  <section id="compose" aria-label="Rich text editor" hidden>
+    <div class="toolbar" aria-label="Formatting">
+      <div class="group" id="modes">
+        <button id="visual-mode" type="button" aria-pressed="true">Rich text</button>
+        <button id="source-mode" type="button" aria-pressed="false">HTML source</button>
+        <button id="import" type="button">Import HTML</button>
+        <input type="file" id="html-file" accept=".html,.htm,text/html" hidden>
+      </div>
+      <div class="group" id="merge-fields" hidden>
+        <select id="field" aria-label="Insert merge field"><option value="">Insert merge field…</option></select>
+      </div>
+    </div>
+    <div class="toolbar" id="format" aria-label="Rich text formatting">
+      <div class="group">
+        <button type="button" data-command="undo" title="Undo">Undo</button>
+        <button type="button" data-command="redo" title="Redo">Redo</button>
+      </div>
+      <div class="group">
+        <select data-command="formatBlock" aria-label="Paragraph style">
+          <option value="">Style</option><option value="div">Normal</option><option value="h1">Heading 1</option>
+          <option value="h2">Heading 2</option><option value="h3">Heading 3</option><option value="blockquote">Quote</option><option value="pre">Preformatted</option>
+        </select>
+        <select data-command="fontName" aria-label="Font">
+          <option value="">Font</option><option>Arial</option><option>Calibri</option><option>Courier New</option>
+          <option>Georgia</option><option>Helvetica</option><option>Tahoma</option><option>Times New Roman</option><option>Trebuchet MS</option><option>Verdana</option>
+        </select>
+        <select data-command="fontSize" aria-label="Font size">
+          <option value="">Size</option><option value="1">Smallest</option><option value="2">Small</option><option value="3">Normal</option>
+          <option value="4">Medium</option><option value="5">Large</option><option value="6">Larger</option><option value="7">Largest</option>
+        </select>
+      </div>
+      <div class="group emphasis">
+        <button type="button" data-command="bold" title="Bold" aria-label="Bold"><b>B</b></button>
+        <button type="button" data-command="italic" title="Italic" aria-label="Italic"><i>I</i></button>
+        <button type="button" data-command="underline" title="Underline" aria-label="Underline"><u>U</u></button>
+        <button type="button" data-command="strikeThrough" title="Strikethrough" aria-label="Strikethrough"><s>S</s></button>
+        <label class="swatch" title="Text color">Text <input type="color" data-command="foreColor" value="#202936" aria-label="Text color"></label>
+        <label class="swatch" title="Highlight color">Highlight <input type="color" data-command="hiliteColor" value="#fff0a8" aria-label="Highlight color"></label>
+      </div>
+      <div class="group">
+        <select data-command="align" aria-label="Alignment">
+          <option value="">Align</option><option value="justifyLeft">Left</option><option value="justifyCenter">Center</option>
+          <option value="justifyRight">Right</option><option value="justifyFull">Justify</option>
+        </select>
+        <select data-command="list" aria-label="Lists and indentation">
+          <option value="">Lists</option><option value="insertUnorderedList">Bulleted list</option><option value="insertOrderedList">Numbered list</option>
+          <option value="indent">Increase indent</option><option value="outdent">Decrease indent</option>
+        </select>
+        <select data-command="more" aria-label="More formatting">
+          <option value="">More</option><option value="subscript">Subscript</option><option value="superscript">Superscript</option>
+          <option value="insertHorizontalRule">Horizontal line</option><option value="removeFormat">Clear formatting</option>
+        </select>
+      </div>
+      <div class="group">
+        <button type="button" data-dialog="link">Link</button><button type="button" data-dialog="image">Image</button>
+        <button type="button" data-dialog="table">Table</button><button type="button" data-dialog="background">Background</button>
+      </div>
+    </div>
+    <div id="editable" class="canvas" contenteditable="true" role="textbox" aria-multiline="true" aria-label="Email body" spellcheck="true"></div>
+    <textarea id="source" class="canvas" aria-label="Email HTML source" spellcheck="false" hidden></textarea>
+  </section>
+  <iframe id="preview" title="Personalized message preview" sandbox hidden></iframe>
+</main>
+
+<dialog id="insert">
+  <form method="dialog">
+    <h2 id="insert-title"></h2>
+    <fieldset id="link" hidden>
+      <label>Web address <input type="text" id="link-url" placeholder="https://example.com"></label>
+      <label>Link text <input type="text" id="link-text"></label>
+    </fieldset>
+    <fieldset id="image" hidden>
+      <label>Image file <input type="file" id="image-file" accept="image/png,image/jpeg,image/gif,image/webp,image/bmp"></label>
+      <label>Or public image URL <input type="text" id="image-url" placeholder="https://example.com/photo.jpg"></label>
+      <label>Alternative text <input type="text" id="image-alt"></label>
+      <label>Width in pixels <input type="number" id="image-width" min="1" placeholder="Original size"></label>
+    </fieldset>
+    <fieldset id="table" hidden>
+      <label>Rows <input type="number" id="rows" min="1" max="30" value="2"></label>
+      <label>Columns <input type="number" id="columns" min="1" max="12" value="2"></label>
+      <label class="checkbox"><input type="checkbox" id="headings" checked> Header row</label>
+    </fieldset>
+    <fieldset id="background" hidden>
+      <label>Background color <input type="color" id="background-color" value="#ffffff"></label>
+      <label>Optional public background image URL <input type="text" id="background-image" placeholder="https://example.com/pattern.png"></label>
+    </fieldset>
+    <p id="insert-error" role="alert"></p>
+    <div class="actions">
+      <button type="submit" value="cancel" formnovalidate>Cancel</button>
+      <button type="submit" value="apply" class="primary">Apply</button>
+    </div>
+  </form>
+</dialog>
+</html>

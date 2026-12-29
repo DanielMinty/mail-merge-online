@@ -1,0 +1,46 @@
+:root {
+  color-scheme: light;
+  font: 14px/1.45 system-ui, sans-serif;
+  color: #202936;
+  background: #f5f6f8;
+}
+[hidden] { display: none !important; }
+* { box-sizing: border-box; }
+body { margin: 0; }
+main { max-width: 1120px; padding: 28px clamp(14px, 4vw, 48px); margin: 0 auto; }
+.page-header { display: flex; justify-content: space-between; align-items: start; gap: 12px 20px; flex-wrap: wrap; }
+h1 { margin: 0; font-size: 26px; line-height: 1.2; overflow-wrap: anywhere; }
+h2 { margin: 0 0 12px; font-size: 18px; }
+p { margin: 6px 0 12px; }
+#subtitle { color: #4b596e; overflow-wrap: anywhere; }
+#status:empty, #insert-error:empty { display: none; }
+[data-error="true"], #insert-error { color: #9b241d; }
+.actions, .group { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+button, select, input, textarea { font: inherit; }
+button, select, input:not([type="checkbox"]) { min-height: 32px; border: 1px solid #aeb8c8; border-radius: 5px; background: #fff; color: inherit; padding: 4px 8px; }
+button, select, input[type="color"] { cursor: pointer; }
+button:hover, select:hover { background: #edf1f6; }
+button:disabled, select:disabled { opacity: .65; cursor: default; }
+:focus-visible { outline: 2px solid #305aa3; outline-offset: 2px; }
+.primary { background: #234b8d; border-color: #234b8d; color: #fff; }
+.primary:hover { background: #19376a; }
+[aria-pressed="true"] { background: #e7effe; border-color: #8ca9db; color: #19376a; }
+.toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; padding: 8px 10px; background: #ebeff4; border-bottom: 1px solid #c7cfdb; }
+.toolbar + .toolbar { background: #f6f8fb; }
+.emphasis button { min-width: 31px; }
+.swatch { display: flex; align-items: center; gap: 3px; }
+input[type="color"] { width: 30px; padding: 3px; }
+#compose, #preview { margin-top: 16px; border: 1px solid #aeb8c8; border-radius: 8px; background: #fff; }
+#compose { overflow: clip; }
+.canvas { display: block; min-height: max(340px, 58vh); width: 100%; padding: clamp(12px, 3vw, 28px); border: 0; background: white; color: #222; }
+#editable { font: 15px/1.5 Arial, sans-serif; overflow: auto; overflow-wrap: break-word; }
+#editable img { max-width: 100%; }
+#editable:focus, #source:focus { outline-offset: -2px; }
+#source { font: 13px/1.5 ui-monospace, monospace; resize: vertical; }
+#preview { width: 100%; min-height: 70vh; }
+dialog { width: min(420px, 94vw); padding: 20px; border: 1px solid #aeb8c8; border-radius: 8px; color: inherit; }
+dialog::backdrop { background: #18233666; }
+dialog fieldset { display: grid; gap: 10px; padding: 0; margin: 0; min-width: 0; border: 0; }
+dialog label { display: grid; gap: 4px; }
+dialog .checkbox { display: flex; align-items: center; }
+dialog .actions { justify-content: end; margin-top: 16px; }

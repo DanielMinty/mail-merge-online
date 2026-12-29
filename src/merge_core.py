@@ -1,4 +1,4 @@
-"""Spreadsheet loading, plain-text mail merge, and durable send history."""
+"""Spreadsheet loading, mail merge, and durable send history."""
 from __future__ import annotations
 
 import csv
@@ -7,14 +7,39 @@ import json
 import re
 import sqlite3
 import unicodedata
-from dataclasses import asdict, dataclass
+from dataclasses import dataclass, field
 from datetime import date, datetime, timezone
 from pathlib import Path
 from urllib.parse import urlsplit
 
+from rich_content import InlineImage, RichContentError, RichTemplate, plain_html, with_image_data
+
 
 class MergeError(ValueError):
     pass
+
+
+@dataclass(frozen=True)
+class Attachment:
+    name: str
+    data: bytes = field(repr=False)
+    digest: str = field(init=False)
+
+    def __post_init__(self):
+        object.__setattr__(self, "digest", hashlib.sha256(self.data).hexdigest())
+
+
+def read_attachments(paths: list[str]) -> tuple[Attachment, ...]:
+    attachments = []
+    for location in paths:
+        path = Path(location)
+        try:
+            if not path.is_file():
+                raise OSError("File is missing or is not a regular file.")
+            attachments.append(Attachment(path.name, path.read_bytes()))
+        except OSError as exc:
+            raise MergeError(f"Cannot read attachment {path.name!r}. Remove it or choose the file again.") from exc
+    return tuple(attachments)
 
 
 def column_key(value: str) -> str:
@@ -145,17 +170,35 @@ class Message:
     cc: tuple[str, ...]
     subject: str
     body: str
+    html: str | None = None
+    inline_images: tuple[InlineImage, ...] = ()
+    attachments: tuple[Attachment, ...] = ()
+
+    def preview_html(self):
+        if self.html is not None:
+            return with_image_data(self.html, {image.key: image for image in self.inline_images})
 
 
 def merge(sheet: Sheet, email_column: str, cc_column: str, global_cc: str,
-          subject: str, body: str) -> tuple[Message, ...]:
+          subject: str, body: str, *, body_html: str | None = None,
+          signature_html: str | None = None,
+          attachments: tuple[Attachment, ...] = ()) -> tuple[Message, ...]:
     email_key = column_key(email_column)
     cc_key = column_key(cc_column)
     keys = {column_key(h) for h in sheet.headers}
     if email_key not in keys or (cc_key and cc_key not in keys):
         raise MergeError("Choose the Email and optional CC columns from the spreadsheet.")
-    if not subject.strip() or not body.strip():
+    try:
+        if body_html is None and signature_html is not None:
+            body_html = plain_html(body)
+        rich = RichTemplate(body_html) if body_html is not None else None
+        signature = RichTemplate(signature_html) if signature_html is not None else None
+    except RichContentError as exc:
+        raise MergeError(str(exc)) from exc
+    if not subject.strip() or not (rich.has_content if rich else body.strip()):
         raise MergeError("Enter a subject and message body.")
+    if signature and not signature.has_content:
+        raise MergeError("Edit the selected signature or choose No signature.")
     fixed_cc = address_list(global_cc)
     seen = {}
     result = []
@@ -169,11 +212,20 @@ def merge(sheet: Sheet, email_column: str, cc_column: str, global_cc: str,
             cc = dict.fromkeys(a.casefold() for a in (*fixed_cc, *address_list(values.get(cc_key, ""))))
             cc.pop(normalized, None)
             rendered_subject = render_template(subject, values, number).strip()
-            rendered_body = render_template(body, values, number)
             if any(ord(c) < 32 for c in rendered_subject):
                 raise MergeError("The subject contains a line break or control character.")
-            result.append(Message(number, recipient, tuple(cc), rendered_subject, rendered_body))
-        except MergeError as exc:
+            if rich:
+                html, rendered_body, images = rich.render(lambda part: render_template(part, values, number))
+                if signature:
+                    footer, footer_text, footer_images = signature.render(lambda part: render_template(part, values, number))
+                    html += '<br><br>' + footer
+                    rendered_body = '\n\n'.join(part for part in (rendered_body, footer_text) if part)
+                    images = tuple(dict.fromkeys((*images, *footer_images)))
+            else:
+                html, images = None, ()
+                rendered_body = render_template(body, values, number)
+            result.append(Message(number, recipient, tuple(cc), rendered_subject, rendered_body, html, images, attachments))
+        except (MergeError, RichContentError) as exc:
             raise MergeError(f"Row {number}: {exc}") from exc
     return tuple(result)
 
@@ -192,7 +244,15 @@ def profile_key(url: str, mailbox: str) -> str:
 
 def campaign_key(url: str, mailbox: str, messages: tuple[Message, ...]) -> str:
     # Reordering spreadsheet rows does not reset the history. Editing content does.
-    content = [{k: v for k, v in asdict(m).items() if k != "row"} for m in messages]
+    content = []
+    for message in messages:
+        entry = {"to": message.to, "cc": message.cc, "subject": message.subject, "body": message.body}
+        if message.html is not None:
+            # Local image references in the markup already contain their content hashes.
+            entry["html"] = message.html
+        if message.attachments:
+            entry["attachments"] = sorted((file.name, file.digest) for file in message.attachments)
+        content.append(entry)
     content.sort(key=lambda m: m["to"].casefold())
     payload = json.dumps([url, mailbox.casefold(), content], sort_keys=True, ensure_ascii=False)
     return hashlib.sha256(payload.encode()).hexdigest()

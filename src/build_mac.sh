@@ -17,7 +17,9 @@ python3 -m venv "$build/venv"
   --osx-bundle-identifier 'local.webmailmerge.desktop' \
   --icon "$build/src/assets/AppIcon.icns" \
   --add-data "$build/src/assets/app-icon-512.png:assets" \
+  --add-data "$build/src/assets/email_editor:assets/email_editor" \
   --add-data "$build/src/picker.js:." \
+  --add-data "$build/src/rich_draft.js:." \
   --collect-all playwright \
   --distpath "$build/dist" --workpath "$build/work" --specpath "$build" \
   "$build/src/mail_merge.py"

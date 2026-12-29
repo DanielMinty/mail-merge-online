@@ -8,10 +8,17 @@ import time
 from pathlib import Path
 from urllib.parse import urlsplit
 
+from playwright.sync_api import TimeoutError as BrowserTimeout
+
 from merge_core import EMAIL_IN_TEXT, Ledger, MergeError, Message
 from mail_providers import PROVIDER_NAMES, provider_for_url, validate_provider_url
 from scheduling import ScheduleRecord, schedule_label, wait_for_schedule
 from browser_session import BrowserSessions
+from draft_attachments import upload_attachments, verify_attachments
+from rich_draft import draft_formatting_changes, verify_rich_body, write_rich_body
+
+COMPOSE_WAIT_SECONDS = 20
+SETUP_POPUP_WAIT_SECONDS = 1.5
 
 
 class Cancelled(Exception):
@@ -41,9 +48,13 @@ def locate(page, spec, visible_only=False):
 
 def visible_unique(page, spec):
     locator = locate(page, spec, visible_only=True)
-    locator.first.wait_for(state="visible", timeout=12000)
-    if locator.count() != 1:
-        raise MergeError(f"A mapped control is ambiguous ({spec['selector']!r} matches {locator.count()} visible controls). Run website setup again.")
+    try:
+        locator.first.wait_for(state="visible", timeout=12000)
+    except BrowserTimeout as exc:
+        raise MergeError(f"The mail website did not show the mapped control ({spec['selector']}). Open the mailbox inbox, close any open drafts, and try again. If the control is visible in a new draft, run Website setup again.") from exc
+    count = locator.count()
+    if count != 1:
+        raise MergeError(f"A mapped control is ambiguous ({spec['selector']!r} matches {count} visible controls). Run website setup again.")
     # Keep the locator strict instead of binding to a positional nth match.
     return locator
 
@@ -117,20 +128,50 @@ def open_compose(inbox, profile, stop):
     check_stop(stop)
     context = inbox.context
     previous = set(context.pages)
+    configured = "subject" in profile
+    compose_fields = {"to": "To", "subject": "Subject", "body": "message body"}
+    if configured and locate(inbox, profile["subject"], visible_only=True).count():
+        raise MergeError("A message is already open in the mailbox tab. Close the draft, return to the inbox, then try again.")
+    inbox.bring_to_front()
     visible_unique(inbox, profile["new"]).click()
-    # Legacy OWA can open its editor in a separate window.
-    deadline = time.monotonic() + 1.5
-    compose = inbox
-    while time.monotonic() < deadline:
-        inbox.wait_for_timeout(100)
-        new_pages = [p for p in context.pages if p not in previous and not p.is_closed()]
-        if new_pages:
+    timeout = COMPOSE_WAIT_SECONDS if configured else SETUP_POPUP_WAIT_SECONDS
+    deadline = time.monotonic() + timeout
+    closest_fields = set()
+    hostname = urlsplit(inbox.url).hostname
+    while True:
+        check_stop(stop)
+        new_pages = [page for page in context.pages if page not in previous and not page.is_closed()
+                     and (page.opener() == inbox or (hostname and urlsplit(page.url).hostname == hostname))]
+        if not configured and new_pages:
             if len(new_pages) != 1:
                 raise MergeError("More than one new window opened. Close extra windows and try again.")
-            compose = new_pages[0]
-            compose.wait_for_load_state("domcontentloaded", timeout=15000)
+            new_pages[0].wait_for_load_state("domcontentloaded", timeout=15000)
+            return new_pages[0]
+        candidates = new_pages if inbox.is_closed() else [inbox, *new_pages]
+        if configured:
+            ready = []
+            for page in candidates:
+                fields = {key for key in compose_fields
+                          if locate(page, profile[key], visible_only=True).count()}
+                if len(fields) > len(closest_fields):
+                    closest_fields = fields
+                if len(fields) == len(compose_fields):
+                    ready.append(page)
+            if len(ready) == 1:
+                return ready[0]
+            if len(ready) > 1:
+                raise MergeError("More than one compose window opened. Close extra drafts and try again.")
+        if not candidates:
+            raise Cancelled("The mailbox browser window was closed.")
+        if time.monotonic() >= deadline:
             break
-    return compose
+        candidates[0].wait_for_timeout(100)
+    if not configured:
+        return inbox
+    if {"subject", "body"} & closest_fields:
+        missing = ", ".join(label for key, label in compose_fields.items() if key not in closest_fields)
+        raise MergeError(f"The compose window opened, but the app could not find its {missing} field. Close the draft and run Website setup if the field is visible when you open a new message yourself.")
+    raise MergeError("The mail website did not open a new compose window. Return to the inbox and close any open drafts or Outlook pop-outs, then try Open first draft again.")
 
 
 def validate_regions(page, profile):
@@ -263,22 +304,68 @@ def recipient_region(page, field_spec, area_spec, other_field_spec):
     return area
 
 
-def write_recipients(page, field_spec, area_spec, addresses, other_field_spec=None):
+def unresolved_outlook_text(field):
+    return field.evaluate(r"""editor => {
+      if (!editor.isContentEditable) return false;
+      // Resolved chips can live inside the editable To box. The address
+      // still being typed is text outside those non-editable chips.
+      const walker = editor.ownerDocument.createTreeWalker(editor, NodeFilter.SHOW_TEXT);
+      while (walker.nextNode()) {
+        const node = walker.currentNode;
+        if (node.parentElement.isContentEditable && node.data.replace(/[\s\u200b\ufeff]/g, '')) return true;
+      }
+      return false;
+    }""")
+
+
+def exact_outlook_option(options, address):
+    matches = [option for option in options.all()
+               if option.is_visible() and recipient_addresses(option) == {address}]
+    return matches[0] if len(matches) == 1 else None
+
+
+def write_recipients(page, field_spec, area_spec, addresses, other_field_spec=None, *, outlook_to=False):
     field = visible_unique(page, field_spec)
     area = recipient_region(page, field_spec, area_spec, other_field_spec)
     if recipient_addresses(area):
         raise MergeError("The new message already contains recipients. Close existing drafts and start again.")
+    # Modern Outlook uses a contenteditable recipient box. Legacy OWA uses
+    # an input and commits on Tab, which avoids selecting a suggested contact.
+    modern_to = outlook_to and field.evaluate("element => element.isContentEditable")
+    options = None
+    if modern_to and len(addresses) == 1:
+        frame = field.element_handle().owner_frame()
+        address = addresses[0].casefold()
+        picker = frame.get_by_role("listbox", name="Recipient Picker", exact=True)
+        options = picker.locator(':is([role="option"], button, [role="button"]):not([role="option"] *)')
     field.fill("; ".join(addresses))
-    # Tab commits address chips without selecting an autocomplete suggestion with Enter.
-    field.press("Tab")
+    if options is not None:
+        # The picker searches the directory asynchronously. An early Enter
+        # can leave the address as plain text even when an exact match arrives.
+        lookup_deadline = time.monotonic() + 3
+        while time.monotonic() < lookup_deadline and exact_outlook_option(options, address) is None:
+            page.wait_for_timeout(100)
+    field.press("Enter" if modern_to else "Tab")
     expected = {a.casefold() for a in addresses}
     deadline = time.monotonic() + 8
     observed = set()
     while time.monotonic() < deadline:
         observed = recipient_addresses(area)
         if observed == expected:
-            return
+            if not modern_to or not unresolved_outlook_text(field):
+                return
+            # The picker can offer a directory contact or a literal address.
+            # Accept either only with evidence of the complete email address.
+            match = exact_outlook_option(options, address) if options is not None else None
+            if match is not None:
+                try:
+                    match.click(timeout=1200)
+                except BrowserTimeout:
+                    pass  # The picker can close as Outlook resolves the address.
+                options = None
         page.wait_for_timeout(150)
+    if modern_to and observed == expected:
+        raise MergeError("Outlook shows the intended To address but has not confirmed it. Check the recipient picker in the draft.")
     raise MergeError(f"Cannot verify the recipient addresses. Expected {sorted(expected)}; saw {sorted(observed)}. Inspect the draft and check the mapped recipient row.")
 
 
@@ -356,19 +443,27 @@ def body_text(locator):
     return locator.inner_text()
 
 
-def verify_message(page, profile, message):
+def verify_message(page, profile, message, uploaded=None):
     ensure_recipient_fields(page, profile)
     for key, other, expected in (("to", "cc", {message.to.casefold()}),
                                  ("cc", "to", {a.casefold() for a in message.cc})):
         if profile.get("provider") == "gmail" and visible_unique(page, profile[key]).input_value().strip():
             raise MergeError(f"Gmail still has unresolved {key.upper()} recipient text. The batch has stopped.")
+        if profile.get("provider", "outlook") == "outlook" and key == "to" and unresolved_outlook_text(visible_unique(page, profile[key])):
+            raise MergeError("Outlook still has an unresolved address in the To field. The batch has stopped.")
         observed = recipient_addresses(recipient_region(page, profile[key], profile[key + "_area"], profile[other]))
         if observed != expected:
             raise MergeError(f"Cannot verify {key.upper()} recipients. Expected {sorted(expected)}; saw {sorted(observed)}. The batch has stopped.")
-    if visible_unique(page, profile["subject"]).input_value() != message.subject:
+    subject = visible_unique(page, profile["subject"])
+    if subject.input_value() != message.subject:
         raise MergeError("The subject in the browser does not match the preview.")
-    if normalize_body(body_text(visible_unique(page, profile["body"]))) != normalize_body(message.body):
+    body = visible_unique(page, profile["body"])
+    if message.html is not None:
+        verify_rich_body(body, message, uploaded, profile.get("provider", "outlook"))
+    elif normalize_body(body_text(body)) != normalize_body(message.body):
         raise MergeError("The body in the browser does not match the preview.")
+    if message.attachments:
+        verify_attachments(subject, message.attachments)
 
 
 def prepare_message(inbox, profile, message, stop):
@@ -381,12 +476,16 @@ def prepare_message(inbox, profile, message, stop):
         write_gmail_recipients(compose, profile, "to", (message.to,))
         write_gmail_recipients(compose, profile, "cc", message.cc)
     else:
-        write_recipients(compose, profile["to"], profile["to_area"], (message.to,), profile["cc"])
+        write_recipients(compose, profile["to"], profile["to_area"], (message.to,), profile["cc"], outlook_to=True)
         write_recipients(compose, profile["cc"], profile["cc_area"], message.cc, profile["to"])
-    visible_unique(compose, profile["subject"]).fill(message.subject)
+    subject = visible_unique(compose, profile["subject"])
+    subject.fill(message.subject)
     body = visible_unique(compose, profile["body"])
     text_box = body.evaluate("element => element.matches('input,textarea')")
-    if not text_box:
+    uploaded = None
+    if message.html is not None:
+        uploaded = write_rich_body(body, message, lambda: check_stop(stop), profile.get("provider", "outlook"))
+    elif not text_box:
         body.click()
         body.press("ControlOrMeta+A")
         body.press("Backspace")
@@ -401,10 +500,14 @@ def prepare_message(inbox, profile, message, stop):
                 compose.keyboard.insert_text(line)
     else:
         body.fill(message.body)
-    verify_message(compose, profile, message)
+    send = visible_unique(compose, profile["send"])
+    if message.attachments:
+        upload_attachments(subject, send, message.attachments, profile.get("provider", "outlook"),
+                           lambda: check_stop(stop))
+    verify_message(compose, profile, message, uploaded)
     # Validate the action before asking the user to approve the batch, so a
     # stale mapping cannot surface only after that approval.
-    if not visible_unique(compose, profile["send"]).is_enabled():
+    if not send.is_enabled():
         raise MergeError("The Send button is disabled. Check the draft.")
     return compose
 
@@ -444,8 +547,12 @@ def run_batch(inbox, profile, messages, campaign, ledger, stop, ask, log, delay=
         return
     log(f"Preparing the first email. {len(pending)} remaining; {len(messages)-len(pending)} previously submitted.")
     compose = prepare_message(inbox, profile, pending[0], stop)
+    approved_formatting = draft_formatting_changes(compose, pending[0])
+    formatting_review = ("\n\nOutlook adjusted some formatting. Check the visible draft, including the images and layout, before approving."
+                         if approved_formatting else "")
+    attachment_review = " and attachments" if pending[0].attachments else ""
     action = f"Start sending all {len(pending)} remaining emails at {schedule_label(scheduled_at)}?\nKeep this app, browser and computer awake until the batch finishes." if scheduled_at else f"Send all {len(pending)} remaining personalized emails now?"
-    if not ask("Review and schedule" if scheduled_at else "Review and send", f"Review the first email in the browser, including To, CC, subject, body and sending mailbox.\n\n{action}\n\nDo not click Send in the browser yourself. Choose No to keep this as an unsent draft.", "yesno"):
+    if not ask("Review and schedule" if scheduled_at else "Review and send", f"Review the first email in the browser, including To, CC, subject, body, sending mailbox{attachment_review}.{formatting_review}\n\n{action}\n\nDo not click Send in the browser yourself. Choose No to keep this as an unsent draft.", "yesno"):
         raise Cancelled("Batch cancelled. The first email remains an unsent draft.")
     record = ScheduleRecord(schedule_file, scheduled_at, campaign, len(pending)) if scheduled_at and schedule_file else None
     try:
@@ -460,6 +567,8 @@ def run_batch(inbox, profile, messages, campaign, ledger, stop, ask, log, delay=
             check_stop(stop)
             if index:
                 compose = prepare_message(inbox, profile, message, stop)
+                if draft_formatting_changes(compose, message) != approved_formatting:
+                    raise MergeError("Outlook formatted this draft differently from the reviewed draft. Review it before retrying.")
             # This rechecks the draft after the timer, including any user edits.
             submit_message(compose, profile, message, campaign, ledger, stop)
             log(f"{index+1}/{len(pending)} submitted — row {message.row}: {message.to}")
@@ -551,9 +660,11 @@ def browser_task(mode, url, mailbox, state_dir, messages, campaign, stop, ask, l
             if profile.get("provider", "outlook") != provider:
                 raise MergeError("Run Website setup for the selected mail service first.")
             if mode == "draft":
-                prepare_message(page, profile, messages[0], stop)
+                compose = prepare_message(page, profile, messages[0], stop)
                 log(f"First personalized draft is open in {service}. Nothing was sent.")
-                ask("Inspect the draft", "Review To, CC, subject and body in the browser. Do not send this draft manually if you plan to run the full batch. Choose OK to return to the app. The browser and draft remain open; close or discard the draft and return to the inbox before the next batch.", "okcancel")
+                if draft_formatting_changes(compose, messages[0]):
+                    log("Outlook adjusted some formatting. Check the image and layout in the visible draft.")
+                ask("Inspect the draft", "Review To, CC, subject, body and any attachments in the browser. Do not send this draft manually if you plan to run the full batch. Choose OK to return to the app. The browser and draft remain open; close or discard the draft and return to the inbox before the next batch.", "okcancel")
             elif mode in ("send", "schedule"):
                 ledger = Ledger(state_dir / "send-history.sqlite3")
                 try:

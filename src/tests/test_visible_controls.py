@@ -1,11 +1,13 @@
 """Hidden legacy OWA composer copies must not hide the active controls."""
 from pathlib import Path
+import threading
 import unittest
+from unittest.mock import patch
 
 from playwright.sync_api import sync_playwright
 
 from merge_core import MergeError
-from owa_browser import visible_unique
+from owa_browser import open_compose, visible_unique
 
 
 SEND = {"selector": 'button[aria-label="Send"]', "frames": []}
@@ -14,6 +16,12 @@ BUTTONS = '''
 <div hidden><button aria-label="Send">Send</button></div>
 <section id="active"><button id="send" aria-label="Send">Send</button></section>
 '''
+COMPOSE = {
+    "new": {"selector": '#new'},
+    "to": {"selector": 'div[aria-label="To"]'},
+    "subject": {"selector": 'input[aria-label="Subject"]'},
+    "body": {"selector": 'div[aria-label="Message body"]'},
+}
 
 
 class VisibleControlTests(unittest.TestCase):
@@ -45,6 +53,38 @@ class VisibleControlTests(unittest.TestCase):
         self.page.set_content(BUTTONS.replace('<div hidden>', '<div>'))
         with self.assertRaisesRegex(MergeError, "ambiguous"):
             visible_unique(self.page, SEND)
+
+    def test_waits_for_a_delayed_outlook_pop_out_and_uses_its_to_field(self):
+        self.page.set_content('''
+          <button id="new">New mail</button>
+          <script>document.querySelector('#new').onclick = () => setTimeout(() => {
+            const draft = window.open('about:blank');
+            draft.document.body.innerHTML = '<div contenteditable aria-label="To"> </div>' +
+              '<input aria-label="Subject"><div contenteditable aria-label="Message body"> </div>';
+          }, 1800);</script>
+        ''')
+        with patch('owa_browser.COMPOSE_WAIT_SECONDS', 4):
+            compose = open_compose(self.page, COMPOSE, threading.Event())
+        self.assertIsNot(compose, self.page)
+        self.assertTrue(visible_unique(compose, COMPOSE['to']).is_visible())
+
+    def test_missing_to_field_identifies_the_open_composer_problem(self):
+        self.page.set_content('''
+          <button id="new">New mail</button>
+          <section hidden><input aria-label="Subject"><div contenteditable aria-label="Message body"> </div></section>
+          <script>document.querySelector('#new').onclick = () => document.querySelector('section').hidden = false;</script>
+        ''')
+        with patch('owa_browser.COMPOSE_WAIT_SECONDS', 0.2), self.assertRaisesRegex(MergeError, 'could not find its To field'):
+            open_compose(self.page, COMPOSE, threading.Event())
+
+    def test_existing_composer_is_left_alone(self):
+        self.page.set_content('''
+          <button id="new" onclick="window.newDraft = true">New mail</button>
+          <section><input aria-label="Subject"><div contenteditable aria-label="Message body"> </div></section>
+        ''')
+        with self.assertRaisesRegex(MergeError, 'already open'):
+            open_compose(self.page, COMPOSE, threading.Event())
+        self.assertIsNone(self.page.evaluate('window.newDraft'))
 
     def test_frame_and_ancestor_mapping_filter_in_the_correct_frame(self):
         self.page.set_content('<button aria-label="Send">Send</button><iframe name="compose"></iframe>')
